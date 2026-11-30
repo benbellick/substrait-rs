@@ -745,7 +745,17 @@ fn has_question_mark<'a>(node: &(dyn SubstraitTypeParserContext<'a> + 'a)) -> bo
 
 #[cfg(test)]
 mod tests {
+    use super::super::return_type::ReturnType;
+    use super::super::types::{ExtensionTypeError, Type, TypeParameter};
     use super::*;
+
+    fn parse(source: &str) -> Result<Type, ExtensionTypeError> {
+        Type::parse(source)
+    }
+
+    fn parse_return_type(source: &str) -> Result<ReturnType, ExtensionTypeError> {
+        ReturnType::parse(source)
+    }
 
     #[test]
     fn type_valued_return_conditionals_are_unsupported() {
@@ -760,7 +770,9 @@ mod tests {
             assert!(
                 matches!(
                     parse_return_type(source),
-                    Err(TypeParseError::UnsupportedNumericExpression(_))
+                    Err(ExtensionTypeError::ParseType(
+                        TypeParseError::UnsupportedNumericExpression(_)
+                    ))
                 ),
                 "{source}"
             );
@@ -774,19 +786,17 @@ mod tests {
             "list<(1 > 0 ? i32 : i64)>",
             "list<IF 1 > 0 THEN i32 ELSE i64>",
         ] {
-            let error = parse_return_type(source)
-                .err()
-                .expect("conditional is unsupported");
+            let error = parse_return_type(source).expect_err("conditional is unsupported");
             assert_eq!(
                 error,
-                TypeParseError::UnsupportedSyntax {
+                ExtensionTypeError::ParseType(TypeParseError::UnsupportedSyntax {
                     construct: "conditional",
                     type_string: source.to_string(),
-                }
+                })
             );
             assert_eq!(
                 error.to_string(),
-                format!("conditional types are not supported yet: {source}")
+                format!("Error parsing type: conditional types are not supported yet: {source}")
             );
         }
     }
@@ -803,7 +813,9 @@ mod tests {
             assert!(
                 matches!(
                     parse_return_type(source),
-                    Err(TypeParseError::ExpectedInteger(_))
+                    Err(ExtensionTypeError::ParseType(
+                        TypeParseError::ExpectedInteger(_)
+                    ))
                 ),
                 "{source}"
             );
@@ -826,7 +838,9 @@ mod tests {
             assert!(
                 matches!(
                     parse_return_type(source),
-                    Err(TypeParseError::UnsupportedNumericExpression(_))
+                    Err(ExtensionTypeError::ParseType(
+                        TypeParseError::UnsupportedNumericExpression(_)
+                    ))
                 ),
                 "{source}"
             );
@@ -839,7 +853,9 @@ mod tests {
             assert!(
                 matches!(
                     parse_return_type(source),
-                    Err(TypeParseError::ExpectedInteger(_))
+                    Err(ExtensionTypeError::ParseType(
+                        TypeParseError::ExpectedInteger(_)
+                    ))
                 ),
                 "{source}"
             );
@@ -847,34 +863,240 @@ mod tests {
     }
 
     #[test]
-    fn parse_multiline_returns_preserve_assignment_order() {
-        let parsed = parse_return_type("P = 10\nS = 2\ndecimal<P, S>").unwrap();
+    fn simple_types_and_nullability() {
+        for (source, kind, nullable) in [
+            ("i32", TypeKind::I32, false),
+            ("i32?", TypeKind::I32, true),
+            ("date", TypeKind::Date, false),
+            ("interval_year?", TypeKind::IntervalYear, true),
+            ("uuid", TypeKind::Uuid, false),
+            ("any", TypeKind::Any, false),
+        ] {
+            assert_eq!(
+                parse(source).unwrap(),
+                Type::new(kind, nullable),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_extension_parameters_preserve_nullability() {
         assert_eq!(
-            parsed.assignments,
-            vec![
-                Assignment {
-                    name: "P".into(),
-                    value: AssignmentValue::Integer(IntegerParameter::Literal(10))
-                },
-                Assignment {
-                    name: "S".into(),
-                    value: AssignmentValue::Integer(IntegerParameter::Literal(2))
-                },
-            ]
+            parse("u!geo?<i32?, u!point<i32, i32>>").unwrap(),
+            Type::extension_with_params(
+                "geo".into(),
+                vec![
+                    TypeParameter::Type(Type::new(TypeKind::I32, true)),
+                    TypeParameter::Type(Type::extension_with_params(
+                        "point".into(),
+                        vec![
+                            TypeParameter::Type(Type::new(TypeKind::I32, false)),
+                            TypeParameter::Type(Type::new(TypeKind::I32, false)),
+                        ],
+                        false,
+                    )),
+                ],
+                true,
+            ),
         );
         assert_eq!(
-            parsed.return_type,
-            TypeExpr::Simple(
-                "decimal",
-                vec![
-                    TypeExprParam::Integer(IntegerParameter::Variable("P".into())),
-                    TypeExprParam::Integer(IntegerParameter::Variable("S".into())),
-                ],
-                false,
-            )
+            parse("Map?<i32, string>").unwrap(),
+            Type::map(
+                Type::new(TypeKind::I32, false),
+                Type::new(TypeKind::String, false),
+                true
+            ),
         );
     }
 
+    #[test]
+    fn function_types_preserve_parameters_return_type_and_nullability() {
+        for (source, parameters, return_type, nullable) in [
+            (
+                "func<i32 -> i64>",
+                vec![Type::new(TypeKind::I32, false)],
+                Type::new(TypeKind::I64, false),
+                false,
+            ),
+            (
+                "FUNC?<any1 -> any2>",
+                vec![Type::new(TypeKind::Variable { id: 1 }, false)],
+                Type::new(TypeKind::Variable { id: 2 }, false),
+                true,
+            ),
+            (
+                "func<(i32, list<any1>) -> i64?>",
+                vec![
+                    Type::new(TypeKind::I32, false),
+                    Type::list(Type::new(TypeKind::Variable { id: 1 }, false), false),
+                ],
+                Type::new(TypeKind::I64, true),
+                false,
+            ),
+            (
+                "func<i32 -> func<i64 -> i64>>",
+                vec![Type::new(TypeKind::I32, false)],
+                Type::new(
+                    TypeKind::Func {
+                        parameters: vec![Type::new(TypeKind::I64, false)],
+                        return_type: Box::new(Type::new(TypeKind::I64, false)),
+                    },
+                    false,
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                parse(source).unwrap(),
+                Type::new(
+                    TypeKind::Func {
+                        parameters,
+                        return_type: Box::new(return_type),
+                    },
+                    nullable
+                ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_function_parameters_and_containers() {
+        let inner = Type::new(
+            TypeKind::Func {
+                parameters: vec![Type::new(TypeKind::I32, false)],
+                return_type: Box::new(Type::new(TypeKind::I64, false)),
+            },
+            false,
+        );
+        assert_eq!(
+            parse("func<func<i32 -> i64> -> boolean>").unwrap(),
+            Type::new(
+                TypeKind::Func {
+                    parameters: vec![inner.clone()],
+                    return_type: Box::new(Type::new(TypeKind::Boolean, false)),
+                },
+                false
+            ),
+        );
+        assert_eq!(
+            parse("list<func<i32 -> i64>>").unwrap(),
+            Type::list(inner, false)
+        );
+        assert_eq!(
+            parse("func<map<string, i64> -> boolean>").unwrap(),
+            Type::new(
+                TypeKind::Func {
+                    parameters: vec![Type::map(
+                        Type::new(TypeKind::String, false),
+                        Type::new(TypeKind::I64, false),
+                        false,
+                    )],
+                    return_type: Box::new(Type::new(TypeKind::Boolean, false)),
+                },
+                false
+            ),
+        );
+    }
+
+    #[test]
+    fn multiple_function_parameters_require_parentheses() {
+        for source in [
+            "func<i32, i64 -> boolean>",
+            "func<list<i32>, map<string, i64> -> boolean>",
+            "func<func<i32 -> i64>, i32 -> boolean>",
+            "list<func<i32, i64 -> boolean>>",
+            "func<i32 -> func<i32, i64 -> boolean>>",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn function_parameters_cannot_be_empty() {
+        for source in [
+            "func<(i32,) -> i64>",
+            "func<(i32, ) -> i64>",
+            "func<(,i32) -> i64>",
+            "func<(i32,,i64) -> boolean>",
+            "func<(func<i32 -> i64>,) -> boolean>",
+            "func<() -> i64>",
+            "func<i32, i64>",
+        ] {
+            assert!(
+                matches!(
+                    parse(source),
+                    Err(ExtensionTypeError::ParseType(TypeParseError::Syntax { .. })),
+                ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_between_tokens() {
+        assert_eq!(
+            parse(" Map ? < string , List < i32 > > ").unwrap(),
+            Type::map(
+                Type::new(TypeKind::String, false),
+                Type::list(Type::new(TypeKind::I32, false), false),
+                true,
+            ),
+        );
+    }
+
+    #[test]
+    fn malformed_types_and_trailing_tokens_are_rejected() {
+        for source in [
+            "",
+            "list<i32",
+            "i32 i64",
+            "list<i32>>",
+            "func<i32 -> i64>garbage",
+            "func<(i32 -> i64>",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn variations_are_not_supported() {
+        for source in ["i32[1]", "Foo?[1]", "u!bar[2]"] {
+            assert_eq!(
+                parse(source),
+                Err(ExtensionTypeError::ParseType(
+                    TypeParseError::UnsupportedVariation(source.to_string()),
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn parse_multiline_returns_preserve_assignment_order() {
+        assert_eq!(
+            parse_return_type("P = 10\nS = 2\ndecimal<P, S>").unwrap(),
+            ReturnType {
+                assignments: vec![
+                    Assignment {
+                        name: "P".into(),
+                        value: AssignmentValue::Integer(IntegerParameter::Literal(10))
+                    },
+                    Assignment {
+                        name: "S".into(),
+                        value: AssignmentValue::Integer(IntegerParameter::Literal(2))
+                    },
+                ],
+                return_type: Type::new(
+                    TypeKind::Decimal {
+                        precision: IntegerParameter::Variable("P".into()),
+                        scale: IntegerParameter::Variable("S".into()),
+                    },
+                    false
+                ),
+            }
+        );
+    }
     #[test]
     fn parse_conditionals_retain_the_condition_and_both_branches() {
         let condition = BooleanExpr::Compare {
@@ -970,8 +1192,8 @@ mod tests {
             then_value: Box::new(IntegerParameter::Literal(10)),
             else_value: Box::new(IntegerParameter::Variable("L".into())),
         };
-        let element = TypeExpr::Simple("varchar", vec![TypeExprParam::Integer(length)], false);
-        let expected = TypeExpr::Simple("list", vec![TypeExprParam::Type(element)], false);
+        let element = Type::new(TypeKind::VarChar { length }, false);
+        let expected = Type::list(element, false);
         assert_eq!(parse("list<varchar<L > 10 ? 10 : L>>").unwrap(), expected);
     }
 
@@ -979,25 +1201,17 @@ mod tests {
     fn parse_nullable_types_do_not_start_conditionals() {
         assert_eq!(
             parse("list<any1?>").unwrap(),
-            TypeExpr::Simple(
-                "list",
-                vec![TypeExprParam::Type(TypeExpr::TypeVariable(1, true))],
-                false,
-            )
+            Type::list(Type::new(TypeKind::Variable { id: 1 }, true), false),
         );
         assert_eq!(
             parse("map<string, any?>").unwrap(),
-            TypeExpr::Simple(
-                "map",
-                vec![
-                    TypeExprParam::Type(TypeExpr::Simple("string", vec![], false)),
-                    TypeExprParam::Type(TypeExpr::Simple("any", vec![], true)),
-                ],
+            Type::map(
+                Type::new(TypeKind::String, false),
+                Type::new(TypeKind::Any, true),
                 false,
-            )
+            ),
         );
     }
-
     #[test]
     fn malformed_multiline_returns_are_rejected() {
         for source in [
@@ -1016,11 +1230,11 @@ mod tests {
 
     #[test]
     fn parse_return_types_allow_no_assignments() {
-        let parsed = parse_return_type("i32\n").unwrap();
-        assert!(parsed.assignments.is_empty());
-        assert_eq!(parsed.return_type, TypeExpr::Simple("i32", vec![], false));
+        assert_eq!(
+            parse_return_type("i32\n").unwrap(),
+            ReturnType::from(Type::new(TypeKind::I32, false)),
+        );
     }
-
     #[test]
     fn calls_retain_function_and_ordered_arguments() {
         assert_eq!(
@@ -1198,12 +1412,11 @@ mod tests {
     fn numeric_parameters_have_explicit_integer_nodes() {
         assert_eq!(
             parse("decimal<P, 2>").unwrap(),
-            TypeExpr::Simple(
-                "decimal",
-                vec![
-                    TypeExprParam::Integer(IntegerParameter::Variable("P".into())),
-                    TypeExprParam::Integer(IntegerParameter::Literal(2)),
-                ],
+            Type::new(
+                TypeKind::Decimal {
+                    precision: IntegerParameter::Variable("P".into()),
+                    scale: IntegerParameter::Literal(2),
+                },
                 false
             )
         );
@@ -1249,9 +1462,9 @@ mod tests {
         ] {
             assert_eq!(
                 parse(source),
-                Ok(TypeExpr::UserDefined(
-                    "box",
-                    vec![TypeExprParam::Integer(IntegerParameter::Literal(expected))],
+                Ok(Type::extension_with_params(
+                    "box".into(),
+                    vec![TypeParameter::Integer(IntegerParameter::Literal(expected))],
                     false
                 )),
                 "{source}"
@@ -1259,8 +1472,8 @@ mod tests {
         }
         assert_eq!(
             parse("u!box<9223372036854775808>"),
-            Err(TypeParseError::InvalidInteger(
-                "9223372036854775808".to_string()
+            Err(ExtensionTypeError::ParseType(
+                TypeParseError::InvalidInteger("9223372036854775808".to_string())
             ))
         );
     }
@@ -1277,23 +1490,15 @@ mod tests {
     }
 
     #[test]
-    fn keyword_names_keep_their_spelling() {
-        assert_eq!(
-            parse("LiSt<DeCiMaL<P, S>>").unwrap(),
-            TypeExpr::Simple(
-                "LiSt",
-                vec![TypeExprParam::Type(parse("DeCiMaL<P, S>").unwrap())],
-                false
-            ),
-        );
+    fn keyword_names_are_normalized() {
+        assert_eq!(parse("LiSt<DeCiMaL<P, S>>"), parse("list<decimal<P, S>>"));
     }
-
     #[test]
     fn numbered_type_variables_are_case_insensitive() {
         for (source, id, nullable) in [("any0", 0, false), ("ANY1", 1, false), ("Any9?", 9, true)] {
             assert_eq!(
                 parse(source).unwrap(),
-                TypeExpr::TypeVariable(id, nullable),
+                Type::new(TypeKind::Variable { id }, nullable),
                 "{source}"
             );
         }
@@ -1308,8 +1513,8 @@ mod tests {
         ] {
             assert_eq!(
                 parse(source),
-                Err(TypeParseError::UnsupportedNumericExpression(
-                    source.to_string()
+                Err(ExtensionTypeError::ParseType(
+                    TypeParseError::UnsupportedNumericExpression(source.to_string())
                 )),
             );
         }
@@ -1319,13 +1524,20 @@ mod tests {
     fn grammar_features_without_an_ast_form_are_rejected() {
         for source in ["nstruct<a: i32>", "ext.u!point"] {
             assert!(
-                matches!(parse(source), Err(TypeParseError::UnsupportedSyntax { .. })),
+                matches!(
+                    parse(source),
+                    Err(ExtensionTypeError::ParseType(
+                        TypeParseError::UnsupportedSyntax { .. }
+                    ))
+                ),
                 "{source}"
             );
         }
         assert_eq!(
             parse("10"),
-            Err(TypeParseError::ExpectedType("10".to_string()))
+            Err(ExtensionTypeError::ParseType(TypeParseError::ExpectedType(
+                "10".to_string()
+            )))
         );
     }
 
@@ -1333,7 +1545,10 @@ mod tests {
     fn syntax_errors_report_the_offending_byte() {
         assert!(matches!(
             parse("list<i32)"),
-            Err(TypeParseError::Syntax { column: 8, .. })
+            Err(ExtensionTypeError::ParseType(TypeParseError::Syntax {
+                column: 8,
+                ..
+            }))
         ));
     }
 }
