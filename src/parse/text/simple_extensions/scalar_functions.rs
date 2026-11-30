@@ -14,6 +14,7 @@ use super::argument::{ArgumentsItem, ArgumentsItemError};
 use super::extensions::TypeContext;
 use super::return_type::ReturnType;
 use super::type_parser::TypeParseError;
+use super::type_parser::parse_return_type;
 use super::types::ExtensionTypeError;
 use crate::parse::Parse;
 use thiserror::Error;
@@ -134,7 +135,7 @@ impl Impl {
         // Parse and validate the return type
         let return_type = match raw.return_.0 {
             RawType::String(s) => {
-                let return_type = match ReturnType::parse(&s) {
+                let return_type = match parse_return_type(&s) {
                     Err(ExtensionTypeError::ParseType(
                         TypeParseError::UnsupportedNumericExpression(_),
                     )) => {
